@@ -45,18 +45,6 @@ var initialArray = strings.Split(
 	",",
 )
 
-// 所有带声调的字符
-var rePhoneticSymbolSource = func(m map[string]string) string {
-	s := ""
-	for k := range m {
-		s = s + k
-	}
-	return s
-}(phoneticSymbol)
-
-// 匹配带声调字符的正则表达式
-var rePhoneticSymbol = regexp.MustCompile("[" + rePhoneticSymbolSource + "]")
-
 // 匹配使用数字标识声调的字符的正则表达式
 var reTone2 = regexp.MustCompile("([aeoiuvnm])([1-4])$")
 
@@ -96,6 +84,23 @@ var finalExceptionsMap = map[string]string{
 }
 var reFinalExceptions = regexp.MustCompile("^(j|q|x)(ū|ú|ǔ|ù)$")
 var reFinal2Exceptions = regexp.MustCompile("^(j|q|x)u(\\d?)$")
+
+// 鼻音（没有声母），韵母处理时不需要去掉声母部分。
+// 注意 m̄/m̀ 是由 m 与组合声调符拼成的多 rune 字符串。
+var nasalSet = map[string]struct{}{
+	"m̄": {}, "ḿ": {}, "m̀": {},
+	"ń": {}, "ň": {}, "ǹ": {},
+}
+
+// 判断带声调的原始拼音是否为鼻音。
+func isNasal(p string) bool {
+	for nasal := range nasalSet {
+		if strings.Contains(p, nasal) {
+			return true
+		}
+	}
+	return false
+}
 
 // NewArgs 返回包含默认配置的 `Args`
 func NewArgs() Args {
@@ -156,23 +161,54 @@ func toFixed(p string, a Args) string {
 	}
 	origP := p
 
-	// 替换拼音中的带声调字符
-	py := rePhoneticSymbol.ReplaceAllStringFunc(p, func(m string) string {
-		symbol, _ := phoneticSymbol[m]
-		switch a.Style {
-		// 不包含声调
-		case Normal, FirstLetter, Finals:
-			// 去掉声调: a1 -> a
-			m = reTone2.ReplaceAllString(symbol, "$1")
-		case Tone2, FinalsTone2, Tone3, FinalsTone3:
-			// 返回使用数字标识声调的字符
-			m = symbol
-		default:
-			// 声调在头上
+	// 替换拼音中的带声调字符。
+	// phoneticSymbol 中既包含单 rune 的带声调字符（如 ā），
+	// 也包含由基础字符与组合声调符拼成的多 rune 字符（如 m̄、ê̄），
+	// 后者需要把相邻的基础字符与组合声调符合并后再查表。
+	py := ""
+	runes := []rune(p)
+	for i := 0; i < len(runes); i++ {
+		base := string(runes[i])
+		if i+1 < len(runes) {
+			combined := base + string(runes[i+1])
+			if symbol, ok := phoneticSymbol[combined]; ok {
+				i++
+				py += convertPhoneticSymbol(combined, symbol, a)
+				continue
+			}
 		}
-		return m
-	})
+		symbol, ok := phoneticSymbol[base]
+		if !ok {
+			py += base
+			continue
+		}
+		py += convertPhoneticSymbol(base, symbol, a)
+	}
+	return finishStyle(py, origP, a)
+}
 
+// 按风格转换单个带声调字符查表得到的声调表示。
+func convertPhoneticSymbol(m, symbol string, a Args) string {
+	switch a.Style {
+	// 不包含声调
+	case Normal, FirstLetter, Finals:
+		// 去掉声调: a1 -> a；没有数字声调的符号（如 v、m）原样返回
+		if loc := reTone2.FindStringSubmatchIndex(symbol); loc != nil {
+			m = symbol[loc[2]:loc[3]]
+		} else {
+			m = symbol
+		}
+	case Tone2, FinalsTone2, Tone3, FinalsTone3:
+		// 返回使用数字标识声调的字符
+		m = symbol
+	default:
+		// 声调在头上
+	}
+	return m
+}
+
+// 处理依赖整个拼音的风格：Tone3 的声调移位、FirstLetter 与韵母风格。
+func finishStyle(py, origP string, a Args) string {
 	switch a.Style {
 	// 将声调移动到最后
 	case Tone3, FinalsTone3:
@@ -181,33 +217,46 @@ func toFixed(p string, a Args) string {
 	switch a.Style {
 	// 首字母
 	case FirstLetter:
-		py = string([]rune(py)[0])
+		if py != "" {
+			py = string([]rune(py)[0])
+		}
 	// 韵母
 	case Finals, FinalsTone, FinalsTone2, FinalsTone3:
-		// 转换为 []rune unicode 编码用于获取第一个拼音字符
-		// 因为 string 是 utf-8 编码不方便获取第一个拼音字符
-		rs := []rune(origP)
-		switch string(rs[0]) {
-		// 因为鼻音没有声母所以不需要去掉声母部分
-		case "ḿ", "ń", "ň", "ǹ":
-		default:
+		// 鼻音没有声母，不需要再去掉声母部分
+		if !isNasal(origP) {
 			py = final(py)
 		}
 	}
 	return py
 }
 
-func applyStyle(p []string, a Args) []string {
-	newP := []string{}
-	seen := make(map[string]struct{})
-	for _, v := range p {
-		v = toFixed(v, a)
-		if _, ok := seen[v]; !ok {
-			newP = append(newP, v)
-			seen[v] = struct{}{}
-		}
+// pinyinItem 是一个候选拼音，并记录它的来源。
+// 来自字典的候选拼音需要按风格做转换，来自 Fallback 的候选拼音原样返回。
+type pinyinItem struct {
+	value    string
+	fallback bool
+}
+
+// 对候选拼音做最终定序：先按是否启用多音字决定是否截断为第一个，
+// 再按风格转换并去重，保证同字在不同风格下候选条数稳定。
+func settle(items []pinyinItem, a Args) []string {
+	if !a.Heteronym && len(items) > 0 {
+		items = items[:1]
 	}
-	return newP
+	result := []string{}
+	seen := make(map[string]struct{})
+	for _, item := range items {
+		value := item.value
+		if !item.fallback {
+			value = toFixed(value, a)
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
 }
 
 // SinglePinyin 把单个 `rune` 类型的汉字转换为拼音.
@@ -216,19 +265,17 @@ func SinglePinyin(r rune, a Args) []string {
 		a.Fallback = Fallback
 	}
 	value, ok := PinyinDict[int(r)]
-	pys := []string{}
+	items := []pinyinItem{}
 	if ok {
-		pys = strings.Split(value, ",")
-	} else {
-		pys = a.Fallback(r, a)
-	}
-	if len(pys) > 0 {
-		if !a.Heteronym {
-			pys = []string{pys[0]}
+		for _, py := range strings.Split(value, ",") {
+			items = append(items, pinyinItem{value: py})
 		}
-		return applyStyle(pys, a)
+	} else {
+		for _, py := range a.Fallback(r, a) {
+			items = append(items, pinyinItem{value: py, fallback: true})
+		}
 	}
-	return pys
+	return settle(items, a)
 }
 
 // Pinyin 汉字转拼音，支持多音字模式.
@@ -244,12 +291,15 @@ func Pinyin(s string, a Args) [][]string {
 }
 
 // LazyPinyin 汉字转拼音，与 `Pinyin` 的区别是：
-// 返回值类型不同，并且不支持多音字模式，每个汉字只取第一个音.
+// 返回值类型不同，并且每个汉字只取第一个音。
+// 注意：这里不会改写调用方传入的 Heteronym，取第一个音由投影完成。
 func LazyPinyin(s string, a Args) []string {
-	a.Heteronym = false
 	pys := []string{}
-	for _, v := range Pinyin(s, a) {
-		pys = append(pys, v[0])
+	for _, r := range s {
+		values := SinglePinyin(r, a)
+		if len(values) > 0 {
+			pys = append(pys, values[0])
+		}
 	}
 	return pys
 }
@@ -258,6 +308,9 @@ func LazyPinyin(s string, a Args) []string {
 // 建议改用 https://github.com/mozillazg/go-slugify
 func Slug(s string, a Args) string {
 	separator := a.Separator
+	if separator == "" {
+		separator = Separator
+	}
 	return strings.Join(LazyPinyin(s, a), separator)
 }
 

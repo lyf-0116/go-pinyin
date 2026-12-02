@@ -191,7 +191,8 @@ func TestLazyPinyin(t *testing.T) {
 func TestSlug(t *testing.T) {
 	s := "中国人"
 	v := Slug(s, Args{})
-	value := "zhongguoren"
+	// 没有显式设置 Separator（零值）时回落到包级默认分隔符
+	value := "zhong-guo-ren"
 	if v != value {
 		t.Errorf("Expected %s, got %s", value, v)
 	}
